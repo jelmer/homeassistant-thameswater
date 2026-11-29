@@ -16,7 +16,7 @@
 		"thameswaterapi"
 	],
 	"requirements": [
-		"thameswaterapi>=0.7.1"
+		"thameswaterapi>=0.7.2"
 	],
 	"version": "1.5.1"
 }
