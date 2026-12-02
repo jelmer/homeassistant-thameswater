@@ -35,7 +35,7 @@ Readings are priced once, when they first arrive, so later tariff changes do not
 ### Installation through HACS
 
 1. Install the custom component using the Home Assistant Community Store (HACS) by adding the Custom Repository:
-https://github.com/jelmer/HA-Thames-Water
+https://github.com/jelmer/homeassistant-thameswater
 2. In the HACS panel, select Thames Water from the repository list and select the DOWNLOAD button.
 3. Restart HA
 4. Go to Settings > Devices & Services > Add Integration and select Thames Water.

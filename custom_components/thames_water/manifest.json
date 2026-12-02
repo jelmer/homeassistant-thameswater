@@ -8,10 +8,10 @@
 	"dependencies": [
 		"recorder"
 	],
-	"documentation": "https://github.com/jelmer/HA-Thames-Water",
+	"documentation": "https://github.com/jelmer/homeassistant-thameswater",
 	"integration_type": "hub",
 	"iot_class": "cloud_polling",
-	"issue_tracker": "https://github.com/jelmer/HA-Thames-Water/issues",
+	"issue_tracker": "https://github.com/jelmer/homeassistant-thameswater/issues",
 	"loggers": [
 		"thameswaterapi"
 	],
