@@ -77,7 +77,7 @@ class TestGenerateHourlyStatistics:
         assert stats == []
 
     def test_single_line(self) -> None:
-        meter_usage = _make_meter_usage([_make_line(10.0, 100.0, "0:00")])
+        meter_usage = _make_meter_usage([_make_line(10.0, 100.0, "1:00")])
         stats = _generate_hourly_statistics_from_meter_usage(
             date(2024, 1, 1), meter_usage
         )
@@ -86,11 +86,19 @@ class TestGenerateHourlyStatistics:
         assert stats[0]["state"] == 10
         assert stats[0]["sum"] == 10
 
+    def test_the_hour_starts_an_hour_before_the_label(self) -> None:
+        """Thames Water labels each hourly line with the hour it ended on."""
+        meter_usage = _make_meter_usage([_make_line(10.0, 100.0, "14:00")])
+        stats = _generate_hourly_statistics_from_meter_usage(
+            date(2024, 1, 1), meter_usage
+        )
+        assert stats[0]["start"] == datetime(2024, 1, 1, 13, 0, tzinfo=LONDON_TZ)
+
     def test_sum_counts_usage_rather_than_the_meter_register(self) -> None:
         meter_usage = _make_meter_usage(
             [
-                _make_line(10.0, 1_117_400.0, "0:00"),
-                _make_line(20.0, 1_117_420.0, "1:00"),
+                _make_line(10.0, 1_117_400.0, "1:00"),
+                _make_line(20.0, 1_117_420.0, "2:00"),
             ]
         )
         stats = _generate_hourly_statistics_from_meter_usage(
@@ -101,8 +109,8 @@ class TestGenerateHourlyStatistics:
     def test_sum_continues_from_the_running_total(self) -> None:
         meter_usage = _make_meter_usage(
             [
-                _make_line(10.0, 1_117_400.0, "0:00"),
-                _make_line(20.0, 1_117_420.0, "1:00"),
+                _make_line(10.0, 1_117_400.0, "1:00"),
+                _make_line(20.0, 1_117_420.0, "2:00"),
             ]
         )
         stats = _generate_hourly_statistics_from_meter_usage(
@@ -113,9 +121,9 @@ class TestGenerateHourlyStatistics:
     def test_multiple_lines(self) -> None:
         meter_usage = _make_meter_usage(
             [
-                _make_line(10.0, 100.0, "0:00"),
-                _make_line(20.0, 120.0, "1:00"),
-                _make_line(5.0, 125.0, "2:00"),
+                _make_line(10.0, 100.0, "1:00"),
+                _make_line(20.0, 120.0, "2:00"),
+                _make_line(5.0, 125.0, "3:00"),
             ]
         )
         stats = _generate_hourly_statistics_from_meter_usage(
@@ -132,7 +140,7 @@ class TestGenerateHourlyStatistics:
     def test_datetime_start_uses_its_date(self) -> None:
         # Only the date of the start argument is used; the hour comes from
         # the line's own label.
-        meter_usage = _make_meter_usage([_make_line(10.0, 100.0, "12:00")])
+        meter_usage = _make_meter_usage([_make_line(10.0, 100.0, "13:00")])
         stats = _generate_hourly_statistics_from_meter_usage(
             datetime(2024, 1, 1, 6, 0), meter_usage
         )
@@ -145,8 +153,8 @@ class TestGenerateHourlyStatistics:
         # position.
         meter_usage = _make_meter_usage(
             [
-                _make_line(10.0, 100.0, "0:00"),
-                _make_line(5.0, 125.0, "14:00"),
+                _make_line(10.0, 100.0, "1:00"),
+                _make_line(5.0, 125.0, "15:00"),
             ]
         )
         stats = _generate_hourly_statistics_from_meter_usage(
@@ -659,9 +667,9 @@ class TestUpdate:
             captured["start"] = start
             return _make_meter_usage(
                 [
-                    _make_line(1.0, 100.0, "0:00"),
-                    _make_line(2.0, 102.0, "1:00"),
-                    _make_line(3.0, 105.0, "2:00"),
+                    _make_line(1.0, 100.0, "1:00"),
+                    _make_line(2.0, 102.0, "2:00"),
+                    _make_line(3.0, 105.0, "3:00"),
                 ]
             ), None
 
@@ -762,7 +770,7 @@ class TestResume:
     async def test_statistics_are_dated_from_the_day_resumed_from(self) -> None:
         coordinator = _make_coordinator()
         usage = _make_meter_usage(
-            [_make_line(1.0, 100.0, "0:00"), _make_line(2.0, 102.0, "1:00")]
+            [_make_line(1.0, 100.0, "1:00"), _make_line(2.0, 102.0, "2:00")]
         )
         with (
             _recorder_with_newest(datetime(2026, 10, 20, 5, tzinfo=LONDON_TZ)),
