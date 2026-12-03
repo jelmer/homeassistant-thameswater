@@ -132,13 +132,17 @@ def get_unique_id(meter_id: str) -> str:
 def _generate_hourly_statistics_from_meter_usage(
     start: date, meter_usage: MeterUsage, running_total: float = 0.0
 ) -> list[StatisticData]:
-    """Convert hourly meter usage lines into StatisticData entries."""
+    """Convert hourly meter usage lines into StatisticData entries.
+
+    Thames Water labels each line with the hour it ended on, so the hour
+    those litres were used in starts an hour before the label.
+    """
     stats = []
     for measurement in meter_usage_lines_to_timeseries(start, meter_usage.Lines):
         running_total += measurement.usage
         stats.append(
             StatisticData(
-                start=measurement.hour_start,
+                start=measurement.hour_start - timedelta(hours=1),
                 state=measurement.usage,
                 sum=running_total,
             )
