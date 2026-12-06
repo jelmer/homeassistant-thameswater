@@ -26,6 +26,7 @@ class ThamesWaterConfigFlow(config_entries.ConfigFlow, domain=DOMAIN):
         self._credentials: dict = {}
         self._client: ThamesWater | None = None
         self._error: str | None = None
+        self._account_labels: dict[str, str] = {}
 
     async def async_step_user(self, user_input=None):
         """Handle the initial step: collect credentials."""
@@ -75,7 +76,12 @@ class ThamesWaterConfigFlow(config_entries.ConfigFlow, domain=DOMAIN):
         choosing = len(account_numbers) > 1
         if choosing:
             if user_input is None:
-                return self._show_account_form(account_numbers)
+                ok, self._account_labels = await self._fetch(
+                    lambda: self._label_accounts(account_numbers), "load the accounts"
+                )
+                if not ok:
+                    return self._abort_reason()
+                return self._show_account_form()
             # The meter endpoints answer for the account whose page was last
             # visited. Assigning marks the session as needing that visit
             # again, and the next data call makes it.
@@ -89,23 +95,25 @@ class ThamesWaterConfigFlow(config_entries.ConfigFlow, domain=DOMAIN):
         if not account.is_smart_metered:
             if not choosing:
                 return self.async_abort(reason="not_smart_metered")
-            return self._show_account_form(
-                account_numbers, {"base": "not_smart_metered"}
-            )
+            return self._show_account_form({"base": "not_smart_metered"})
 
         self._credentials["account_number"] = str(self._client.account_number)
         return await self.async_step_meter()
 
-    def _show_account_form(
-        self, account_numbers: list[int], errors: dict[str, str] | None = None
-    ):
+    def _label_accounts(self, account_numbers: list[int]) -> dict[str, str]:
+        """Name each contract account by its property's address (blocking)."""
+        assert self._client is not None
+        labels = {}
+        for number in account_numbers:
+            self._client.account_number = number
+            account = self._client.get_account()
+            labels[str(number)] = account.property.address.fullAddress
+        return labels
+
+    def _show_account_form(self, errors: dict[str, str] | None = None):
         """Ask which contract account to read."""
         data_schema = vol.Schema(
-            {
-                vol.Required("account_number"): vol.In(
-                    {str(n): str(n) for n in account_numbers}
-                ),
-            }
+            {vol.Required("account_number"): vol.In(self._account_labels)}
         )
         return self.async_show_form(
             step_id="account", data_schema=data_schema, errors=errors
