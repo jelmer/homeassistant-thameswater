@@ -1,6 +1,16 @@
 {
   "config": {
     "step": {
+      "user": {
+        "data": {
+          "username": "Email",
+          "password": "Password",
+          "account_number": "Contract account number (optional)"
+        },
+        "data_description": {
+          "account_number": "Leave blank unless asked. Some Thames Water logins don't say which account they belong to; the number is on your bill."
+        }
+      },
       "account": {
         "data": {
           "account_number": "Contract account"
@@ -21,6 +31,8 @@
     "error": {
       "invalid_auth": "Thames Water rejected the username or password.",
       "cannot_connect": "Could not reach Thames Water. Check the Home Assistant log for details.",
+      "no_default_account": "Thames Water accepted the sign-in but didn't say which account it belongs to. Enter your contract account number from your bill.",
+      "invalid_account_number": "A contract account number is digits only.",
       "not_smart_metered": "That account has no smart meter, so Thames Water publishes no readings for it.",
       "no_meters": "The Thames Water account has no meters to read from."
     },

@@ -2,6 +2,7 @@
 
 from collections.abc import Mapping
 from datetime import datetime, timedelta
+from functools import partial
 import logging
 from typing import Any
 
@@ -14,6 +15,14 @@ from .const import DOMAIN
 from .sensor import INITIAL_HISTORY, LONDON_TZ
 
 _LOGGER = logging.getLogger(__name__)
+
+# The ID token claims thameswaterapi reads the contract account from.
+DEFAULT_ACCOUNT_CLAIM = "extension_DefaultContractAccountNumber"
+AVAILABLE_ACCOUNTS_CLAIM = "extension_AvailableContractAccounts"
+
+
+class NoDefaultAccount(Exception):
+    """The login names no contract account, so one has to be entered."""
 
 
 class ThamesWaterConfigFlow(config_entries.ConfigFlow, domain=DOMAIN):
@@ -32,20 +41,35 @@ class ThamesWaterConfigFlow(config_entries.ConfigFlow, domain=DOMAIN):
         errors = {}
         if user_input is not None:
             self._credentials = user_input
-            try:
-                self._client = await self.hass.async_add_executor_job(
-                    self._authenticate,
-                    user_input["username"],
-                    user_input["password"],
-                )
-            except AuthenticationError:
-                _LOGGER.exception("Thames Water rejected the sign-in")
-                errors["base"] = "invalid_auth"
-            except Exception:
-                _LOGGER.exception("Could not sign in to Thames Water")
-                errors["base"] = "cannot_connect"
+            account_number = (user_input.get("account_number") or "").strip()
+            if account_number and not account_number.isdigit():
+                errors["account_number"] = "invalid_account_number"
             else:
-                return await self.async_step_account()
+                try:
+                    self._client = await self.hass.async_add_executor_job(
+                        partial(
+                            self._authenticate,
+                            user_input["username"],
+                            user_input["password"],
+                            account_number=(
+                                int(account_number) if account_number else None
+                            ),
+                        )
+                    )
+                except AuthenticationError:
+                    _LOGGER.exception("Thames Water rejected the sign-in")
+                    errors["base"] = "invalid_auth"
+                except NoDefaultAccount:
+                    _LOGGER.warning(
+                        "Thames Water signed in but named no contract account; "
+                        "asking for one"
+                    )
+                    errors["base"] = "no_default_account"
+                except Exception:
+                    _LOGGER.exception("Could not sign in to Thames Water")
+                    errors["base"] = "cannot_connect"
+                else:
+                    return await self.async_step_account()
 
         data_schema = vol.Schema(
             {
@@ -53,6 +77,8 @@ class ThamesWaterConfigFlow(config_entries.ConfigFlow, domain=DOMAIN):
                     "username", description={"suggested_value": "email@example.com"}
                 ): str,
                 vol.Required("password"): str,
+                # Only needed when Thames Water's sign-in names no account.
+                vol.Optional("account_number"): str,
             }
         )
 
@@ -164,9 +190,12 @@ class ThamesWaterConfigFlow(config_entries.ConfigFlow, domain=DOMAIN):
         if user_input is not None:
             try:
                 await self.hass.async_add_executor_job(
-                    self._authenticate,
-                    entry.data["username"],
-                    user_input["password"],
+                    partial(
+                        self._authenticate,
+                        entry.data["username"],
+                        user_input["password"],
+                        account_number=int(entry.data["account_number"]),
+                    )
                 )
             except AuthenticationError:
                 _LOGGER.exception("Thames Water rejected the sign-in")
@@ -215,8 +244,41 @@ class ThamesWaterConfigFlow(config_entries.ConfigFlow, domain=DOMAIN):
         return self.async_abort(reason=self._error)
 
     @staticmethod
-    def _authenticate(username: str, password: str) -> ThamesWater:
-        """Authenticate with Thames Water (blocking, run in executor)."""
-        client = ThamesWater(email=username, password=password)
-        client.authenticate()
+    def _authenticate(
+        username: str, password: str, account_number: int | None = None
+    ) -> ThamesWater:
+        """Authenticate with Thames Water (blocking, run in executor).
+
+        Without an account number, thameswaterapi takes the one the ID token
+        names as the default. Some logins carry that claim empty, and the
+        library then fails converting it. The session is already established
+        by then, so the token's list of available accounts is read instead,
+        and failing that the user is asked for the number.
+        """
+        client = ThamesWater(
+            email=username, password=password, account_number=account_number
+        )
+        try:
+            client.authenticate()
+        except ValueError:
+            claims = getattr(client, "_id_token_claims", None) or {}
+            if account_number is not None or claims.get(DEFAULT_ACCOUNT_CLAIM):
+                raise
+            available = _parse_accounts(claims.get(AVAILABLE_ACCOUNTS_CLAIM))
+            if not available:
+                raise NoDefaultAccount from None
+            _LOGGER.debug(
+                "The sign-in named no default account; using the first of %d "
+                "available",
+                len(available),
+            )
+            client.account_number = available[0]
+            client.authenticate()
         return client
+
+
+def _parse_accounts(raw: object) -> list[int]:
+    """Return the account numbers in a comma-separated claim, skipping junk."""
+    if not isinstance(raw, str):
+        return []
+    return [int(part) for part in raw.split(",") if part.strip().isdigit()]

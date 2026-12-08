@@ -2,7 +2,7 @@
 
 from __future__ import annotations
 
-from collections.abc import Generator
+from collections.abc import Callable, Generator
 from datetime import datetime, timedelta
 from types import SimpleNamespace
 from unittest.mock import patch
@@ -11,8 +11,14 @@ import pytest
 from homeassistant import config_entries, data_entry_flow
 from homeassistant.core import HomeAssistant
 from pytest_homeassistant_custom_component.common import MockConfigEntry
-from thameswaterapi import AuthenticationError
+from thameswaterapi import AuthenticationError, ThamesWater
 
+from custom_components.thames_water.config_flow import (
+    AVAILABLE_ACCOUNTS_CLAIM,
+    DEFAULT_ACCOUNT_CLAIM,
+    NoDefaultAccount,
+    ThamesWaterConfigFlow,
+)
 from custom_components.thames_water.const import DOMAIN
 from custom_components.thames_water.sensor import LONDON_TZ
 
@@ -256,4 +262,140 @@ async def test_reauth_keeps_a_password_only_once_it_signs_in(
     assert result["type"] == data_entry_flow.FlowResultType.ABORT
     assert result["reason"] == "reauth_successful"
     assert authenticate.call_args.args == (CREDENTIALS["username"], "correct horse")
+    # The stored account is passed on, so reauth never depends on the token
+    # naming a default one.
+    assert authenticate.call_args.kwargs == {"account_number": 12345678}
     assert entry.data["password"] == "correct horse"
+
+
+@pytest.fixture
+def signed_in_with_claims() -> Generator[Callable[[dict[str, str]], list[int]]]:
+    """Drive the real `ThamesWater.authenticate` with chosen ID token claims.
+
+    Every network step of the sign-in is replaced, so what remains is the
+    library's own handling of the account claims, which is what a login
+    without a default account trips over. The returned function sets the
+    claims and gives the account numbers the meter page was visited for.
+    """
+    claims: dict[str, str] = {}
+    visited: list[int] = []
+
+    def establish(client: ThamesWater, id_token: str) -> None:
+        client._id_token_claims = dict(claims)
+
+    def visit(client: ThamesWater) -> None:
+        visited.append(client._account_number)
+
+    def configure(new_claims: dict[str, str]) -> list[int]:
+        claims.clear()
+        claims.update(new_claims)
+        return visited
+
+    with (
+        patch.object(ThamesWater, "_authenticate_with_refresh_token", lambda c: None),
+        patch.object(ThamesWater, "_authenticate_silently", lambda c: None),
+        patch.object(ThamesWater, "_authenticate_with_password", lambda c: "token"),
+        patch.object(ThamesWater, "_establish_session", establish),
+        patch.object(ThamesWater, "_visit_meter_page", visit),
+    ):
+        yield configure
+
+
+def test_an_empty_default_account_falls_back_to_the_available_ones(
+    signed_in_with_claims: Callable[[dict[str, str]], list[int]],
+) -> None:
+    """The login of issue-reporting users: a blank default, one account listed."""
+    visited = signed_in_with_claims(
+        {DEFAULT_ACCOUNT_CLAIM: "", AVAILABLE_ACCOUNTS_CLAIM: "900012345678,111"}
+    )
+
+    client = ThamesWaterConfigFlow._authenticate("a@example.com", "pw")
+
+    assert client.account_number == 900012345678
+    assert visited == [900012345678]
+
+
+def test_no_account_in_the_token_asks_for_one(
+    signed_in_with_claims: Callable[[dict[str, str]], list[int]],
+) -> None:
+    """With nothing to fall back on, the user is asked rather than shown a crash."""
+    signed_in_with_claims({DEFAULT_ACCOUNT_CLAIM: "", AVAILABLE_ACCOUNTS_CLAIM: ""})
+
+    with pytest.raises(NoDefaultAccount):
+        ThamesWaterConfigFlow._authenticate("a@example.com", "pw")
+
+
+def test_an_entered_account_number_is_used_without_the_claim(
+    signed_in_with_claims: Callable[[dict[str, str]], list[int]],
+) -> None:
+    """A number the user typed wins, and the blank claim is never read."""
+    visited = signed_in_with_claims({DEFAULT_ACCOUNT_CLAIM: ""})
+
+    client = ThamesWaterConfigFlow._authenticate(
+        "a@example.com", "pw", account_number=42
+    )
+
+    assert client.account_number == 42
+    assert visited == [42]
+
+
+def test_a_default_account_is_used_as_before(
+    signed_in_with_claims: Callable[[dict[str, str]], list[int]],
+) -> None:
+    """Logins that name a default are unaffected by the fallback."""
+    visited = signed_in_with_claims(
+        {DEFAULT_ACCOUNT_CLAIM: "777", AVAILABLE_ACCOUNTS_CLAIM: "777,888"}
+    )
+
+    client = ThamesWaterConfigFlow._authenticate("a@example.com", "pw")
+
+    assert client.account_number == 777
+    assert visited == [777]
+
+
+async def test_a_login_naming_no_account_asks_for_the_number(
+    hass: HomeAssistant,
+) -> None:
+    """The form explains what is missing instead of `cannot_connect`."""
+    flow_id = await _start(hass)
+    with patch(
+        "custom_components.thames_water.config_flow."
+        "ThamesWaterConfigFlow._authenticate",
+        side_effect=NoDefaultAccount,
+    ):
+        result = await hass.config_entries.flow.async_configure(flow_id, CREDENTIALS)
+
+    assert result["type"] == data_entry_flow.FlowResultType.FORM
+    assert result["errors"] == {"base": "no_default_account"}
+
+
+async def test_an_entered_account_number_is_passed_to_the_sign_in(
+    hass: HomeAssistant,
+) -> None:
+    flow_id = await _start(hass)
+    with patch(
+        "custom_components.thames_water.config_flow."
+        "ThamesWaterConfigFlow._authenticate",
+        side_effect=OSError("stop after sign-in"),
+    ) as authenticate:
+        await hass.config_entries.flow.async_configure(
+            flow_id, {**CREDENTIALS, "account_number": " 900012345678 "}
+        )
+
+    assert authenticate.call_args.kwargs == {"account_number": 900012345678}
+
+
+async def test_a_non_numeric_account_number_is_rejected_on_the_form(
+    hass: HomeAssistant,
+) -> None:
+    flow_id = await _start(hass)
+    with patch(
+        "custom_components.thames_water.config_flow."
+        "ThamesWaterConfigFlow._authenticate",
+    ) as authenticate:
+        result = await hass.config_entries.flow.async_configure(
+            flow_id, {**CREDENTIALS, "account_number": "90001-234"}
+        )
+
+    assert result["errors"] == {"account_number": "invalid_account_number"}
+    authenticate.assert_not_called()
