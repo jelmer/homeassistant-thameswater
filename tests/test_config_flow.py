@@ -315,6 +315,33 @@ def test_an_empty_default_account_falls_back_to_the_available_ones(
     assert visited == [900012345678]
 
 
+def test_an_absent_default_account_claim_falls_back_too(
+    signed_in_with_claims: Callable[[dict[str, str]], list[int]],
+) -> None:
+    """The library looks the claim up by key, so a missing one is a KeyError."""
+    signed_in_with_claims({AVAILABLE_ACCOUNTS_CLAIM: "555"})
+
+    client = ThamesWaterConfigFlow._authenticate("a@example.com", "pw")
+
+    assert client.account_number == 555
+
+
+def test_a_value_error_before_the_token_is_not_mistaken_for_a_blank_claim(
+    signed_in_with_claims: Callable[[dict[str, str]], list[int]],
+) -> None:
+    """A malformed response is still reported as the failure it is."""
+    signed_in_with_claims({DEFAULT_ACCOUNT_CLAIM: ""})
+
+    def malformed(client: ThamesWater) -> str:
+        raise ValueError("Expecting value: line 1 column 1 (char 0)")
+
+    with (
+        patch.object(ThamesWater, "_authenticate_with_password", malformed),
+        pytest.raises(ValueError, match="Expecting value"),
+    ):
+        ThamesWaterConfigFlow._authenticate("a@example.com", "pw")
+
+
 def test_no_account_in_the_token_asks_for_one(
     signed_in_with_claims: Callable[[dict[str, str]], list[int]],
 ) -> None:

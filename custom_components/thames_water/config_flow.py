@@ -260,9 +260,17 @@ class ThamesWaterConfigFlow(config_entries.ConfigFlow, domain=DOMAIN):
         )
         try:
             client.authenticate()
-        except ValueError:
+        except (ValueError, KeyError):
+            # A blank claim fails int() and an absent one the lookup. Anything
+            # else raising these (a malformed response is a ValueError too)
+            # happens before the token's claims are known, or with a default
+            # named, and is a real failure.
             claims = getattr(client, "_id_token_claims", None) or {}
-            if account_number is not None or claims.get(DEFAULT_ACCOUNT_CLAIM):
+            if (
+                account_number is not None
+                or not claims
+                or str(claims.get(DEFAULT_ACCOUNT_CLAIM) or "").strip()
+            ):
                 raise
             available = _parse_accounts(claims.get(AVAILABLE_ACCOUNTS_CLAIM))
             if not available:
