@@ -72,6 +72,9 @@ COST_STATISTIC_ID = f"{DOMAIN}:thameswater_consumption_cost"
 # from. Readings lag by about three days.
 INITIAL_HISTORY = timedelta(days=6)
 
+# Large hourly requests can time out or return only the beginning of the range.
+MAX_USAGE_DAYS = 30
+
 LONDON_TZ = ZoneInfo("Europe/London")
 
 
@@ -315,9 +318,31 @@ class ThamesWaterCoordinator(DataUpdateCoordinator[ThamesWaterData]):
         if should_close:
             self._client.close()
 
+    def _fetch_hourly_usage(
+        self, start: date, end: date
+    ) -> list[tuple[date, MeterUsage]]:
+        """Fetch long histories in small windows, each with its own date origin.
+
+        An hourly label has no date. If a response ends part-way through a
+        day, appending the next response's lines would date them too early.
+        """
+        windows = []
+        while start <= end:
+            last = min(start + timedelta(days=MAX_USAGE_DAYS - 1), end)
+            usage = self._client.get_meter_usage(
+                self._meter_id, start, last, granularity="H"
+            )
+            if usage.IsError:
+                # Do not consume the requested import range on a partial failure.
+                raise ValueError(f"Meter usage unavailable from {start} to {last}")
+            if usage.Lines:
+                windows.append((start, usage))
+            start = last + timedelta(days=1)
+        return windows
+
     def _fetch(
         self, start: date, end: date
-    ) -> tuple[MeterUsage | None, Account | None]:
+    ) -> tuple[list[tuple[date, MeterUsage]] | None, Account | None]:
         """Sign in once and fetch the readings and the account (blocking).
 
         The two come from different APIs, so one failing does not cost the other.
@@ -330,9 +355,7 @@ class ThamesWaterCoordinator(DataUpdateCoordinator[ThamesWaterData]):
             try:
                 self._client.authenticate()
                 try:
-                    hourly_usage = self._client.get_meter_usage(
-                        self._meter_id, start, end, granularity="H"
-                    )
+                    hourly_usage = self._fetch_hourly_usage(start, end)
                 except Exception:
                     _LOGGER.exception(
                         "Failed to fetch hourly meter usage from Thames Water"
@@ -437,13 +460,18 @@ class ThamesWaterCoordinator(DataUpdateCoordinator[ThamesWaterData]):
         data = replace(self.data or ThamesWaterData(), account=account)
 
         # Hourly statistics
-        if hourly_usage is not None and len(hourly_usage.Lines) > 0:
-            _LOGGER.info("Fetched %d hourly entries", len(hourly_usage.Lines))
-            hourly_stats = _generate_hourly_statistics_from_meter_usage(
-                start, hourly_usage, running_total
-            )
+        if hourly_usage:
+            hourly_stats = []
+            for window_start, usage in hourly_usage:
+                hourly_stats.extend(
+                    _generate_hourly_statistics_from_meter_usage(
+                        window_start, usage, running_total
+                    )
+                )
+                running_total = hourly_stats[-1]["sum"]
+            _LOGGER.info("Fetched %d hourly entries", len(hourly_stats))
             data = ThamesWaterData(
-                latest_read=hourly_usage.Lines[-1].Read,
+                latest_read=usage.Lines[-1].Read,
                 last_reading_time=hourly_stats[-1]["start"],
                 account=account,
             )
