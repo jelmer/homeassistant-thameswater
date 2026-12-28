@@ -412,9 +412,10 @@ class TestUpdateWritesCost:
         coordinator = _make_coordinator(_tariff())
 
         def fake_fetch(start, end):
-            return _make_meter_usage(
+            usage = _make_meter_usage(
                 [_make_line(100.0, 500.0, "0:00"), _make_line(50.0, 550.0, "1:00")]
-            ), None
+            )
+            return [(start, usage)], None
 
         with (
             _recorder(None, []),
@@ -578,7 +579,11 @@ class TestUpdate:
 
         coordinator.hass.async_add_executor_job = slow_executor_job
         with (
-            patch.object(coordinator, "_fetch", return_value=(usage, None)),
+            patch.object(
+                coordinator,
+                "_fetch",
+                side_effect=lambda start, end: ([(start, usage)], None),
+            ),
             patch.object(coordinator, "_inject_statistics"),
         ):
             refreshes = [
@@ -665,13 +670,14 @@ class TestUpdate:
 
         def fake_fetch(start, end):
             captured["start"] = start
-            return _make_meter_usage(
+            usage = _make_meter_usage(
                 [
                     _make_line(1.0, 100.0, "1:00"),
                     _make_line(2.0, 102.0, "2:00"),
                     _make_line(3.0, 105.0, "3:00"),
                 ]
-            ), None
+            )
+            return [(start, usage)], None
 
         with (
             patch.object(coordinator, "_fetch", side_effect=fake_fetch),
@@ -695,9 +701,10 @@ class TestUpdate:
 
     async def test_a_refresh_with_nothing_new_keeps_the_last_reading(self) -> None:
         coordinator = _make_coordinator()
+        usage = _make_meter_usage([_make_line(1.0, 100.0, "0:00")])
         fetched = [
-            (_make_meter_usage([_make_line(1.0, 100.0, "0:00")]), None),
-            (_make_meter_usage([]), None),
+            ([(date(2026, 1, 1), usage)], None),
+            ([], None),
             (None, None),
         ]
 
@@ -720,7 +727,8 @@ class TestResume:
 
         def fake_fetch(start, end):
             captured["start"], captured["end"] = start, end
-            return _make_meter_usage([_make_line(1.0, 1.0, "0:00")]), None
+            usage = _make_meter_usage([_make_line(1.0, 1.0, "0:00")])
+            return [(start, usage)], None
 
         with (
             _recorder_with_newest(newest, earlier=earlier),
@@ -774,7 +782,11 @@ class TestResume:
         )
         with (
             _recorder_with_newest(datetime(2026, 10, 20, 5, tzinfo=LONDON_TZ)),
-            patch.object(coordinator, "_fetch", return_value=(usage, None)),
+            patch.object(
+                coordinator,
+                "_fetch",
+                side_effect=lambda start, end: ([(start, usage)], None),
+            ),
             patch.object(coordinator, "_inject_statistics") as inject,
         ):
             await coordinator._async_update_data()
@@ -797,7 +809,11 @@ class TestResume:
         )
         with (
             _recorder_with_newest(newest, total, earlier=earlier),
-            patch.object(coordinator, "_fetch", return_value=(usage, None)),
+            patch.object(
+                coordinator,
+                "_fetch",
+                side_effect=lambda start, end: ([(start, usage)], None),
+            ),
             patch.object(coordinator, "_inject_statistics") as inject,
         ):
             await coordinator._async_update_data()
@@ -836,13 +852,7 @@ class TestResume:
 
 
 class TestImportChosenAtSetup:
-    async def _update(
-        self,
-        import_from: date,
-        newest: datetime | None,
-        earlier: list[dict] | None = None,
-        newest_usage: float = 0.0,
-    ) -> tuple[date, list[float]]:
+    def _coordinator(self, import_from: date) -> ThamesWaterCoordinator:
         entry = MockConfigEntry(
             domain=DOMAIN,
             data={
@@ -853,13 +863,96 @@ class TestImportChosenAtSetup:
                 "import_from": import_from.isoformat(),
             },
         )
-        coordinator = ThamesWaterCoordinator(_FakeHass(), entry, MagicMock(data=None))
+        return ThamesWaterCoordinator(_FakeHass(), entry, MagicMock(data=None))
+
+    async def test_long_history_keeps_the_dates_after_incomplete_and_empty_windows(
+        self,
+    ) -> None:
+        today = datetime.now(LONDON_TZ).date()
+        # A re-added entry asks for less history than the recorder is missing.
+        newest = today - timedelta(days=63)
+        stored = datetime.combine(newest, datetime.min.time(), LONDON_TZ)
+        coordinator = self._coordinator(today - timedelta(days=45))
+
+        with (
+            _recorder_with_newest(stored, total=105.0, usage=5.0),
+            patch.object(coordinator, "_client") as client,
+            patch.object(coordinator, "_inject_statistics") as inject,
+        ):
+            client.get_meter_usage.side_effect = [
+                _make_meter_usage([_make_line(5.0, 105.0, "17:00")]),
+                _make_meter_usage([]),
+                _make_meter_usage([_make_line(3.0, 108.0, "2:00")]),
+            ]
+            data = await coordinator._async_update_data()
+
+        client.authenticate.assert_called_once()
+        client.get_account.assert_called_once()
+        requests = client.get_meter_usage.call_args_list
+        assert [request.args[1:] for request in requests] == [
+            (newest, newest + timedelta(days=29)),
+            (newest + timedelta(days=30), newest + timedelta(days=59)),
+            (newest + timedelta(days=60), today),
+        ]
+        stats = inject.call_args_list[1].args[2]
+        assert [row["start"] for row in stats] == [
+            stored.replace(hour=16),
+            (stored + timedelta(days=60)).replace(hour=1),
+        ]
+        assert [row["sum"] for row in stats] == [105.0, 108.0]
+        assert data.latest_read == 108.0
+        assert data.last_reading_time == stats[-1]["start"]
+
+    @pytest.mark.parametrize("failure", ["timeout", "error"])
+    async def test_a_failed_window_leaves_the_import_for_retry(
+        self, failure: str
+    ) -> None:
+        start = datetime.now(LONDON_TZ).date() - timedelta(days=40)
+        coordinator = self._coordinator(start)
+        first = _make_meter_usage([_make_line(2.0, 102.0, "1:00")])
+        last = _make_meter_usage([_make_line(1.0, 103.0, "1:00")])
+        error = _make_meter_usage([])
+        error.IsError = True
+        with (
+            patch.object(coordinator, "_client") as client,
+            patch.object(coordinator, "_inject_statistics") as inject,
+            patch.object(coordinator.hass.config_entries, "async_update_entry") as update,
+        ):
+            client.get_meter_usage.side_effect = [
+                first,
+                TimeoutError() if failure == "timeout" else error,
+                first,
+                last,
+            ]
+            data = await coordinator._async_update_data()
+            assert data.account is client.get_account.return_value
+            inject.assert_not_called()
+            update.assert_not_called()
+
+            retry = await coordinator._async_update_data()
+            assert retry.latest_read == 103.0
+            assert [row["sum"] for row in inject.call_args_list[1].args[2]] == [2.0, 3.0]
+            update.assert_called_once()
+            assert "import_from" not in update.call_args.kwargs["data"]
+
+    async def _update(
+        self,
+        import_from: date,
+        newest: datetime | None,
+        earlier: list[dict] | None = None,
+        newest_usage: float = 0.0,
+    ) -> tuple[date, list[float]]:
+        coordinator = self._coordinator(import_from)
         usage = _make_meter_usage(
             [_make_line(1.0, 100.0, "0:00"), _make_line(2.0, 102.0, "1:00")]
         )
         with (
             _recorder_with_newest(newest, 300.0, newest_usage, earlier),
-            patch.object(coordinator, "_fetch", return_value=(usage, None)) as fetch,
+            patch.object(
+                coordinator,
+                "_fetch",
+                side_effect=lambda start, end: ([(start, usage)], None),
+            ) as fetch,
             patch.object(coordinator, "_inject_statistics") as inject,
         ):
             await coordinator._async_update_data()
@@ -1055,13 +1148,14 @@ class TestSetup:
         assert await hass.config_entries.async_setup(entry.entry_id)
         await hass.async_block_till_done(wait_background_tasks=True)
 
-        assert client.get_meter_usage.call_args.args[1] == date(2026, 1, 1)
+        assert client.get_meter_usage.call_args_list[0].args[1] == date(2026, 1, 1)
+        client.get_meter_usage.reset_mock()
         assert "import_from" not in entry.data
 
         async_fire_time_changed(hass, dt_util.utcnow() + UPDATE_INTERVAL)
         await hass.async_block_till_done(wait_background_tasks=True)
 
-        assert client.get_meter_usage.call_args.args[1] != date(2026, 1, 1)
+        assert client.get_meter_usage.call_args_list[0].args[1] != date(2026, 1, 1)
 
     async def test_a_rejected_password_asks_for_a_new_one(
         self, hass: HomeAssistant, client: MagicMock
